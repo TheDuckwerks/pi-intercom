@@ -1,4 +1,11 @@
 <p>
+
+> **Duckwerks fork.** Upstream [nicobailon/pi-intercom](https://github.com/nicobailon/pi-intercom) plus
+> three changes: **non-blocking asks** (a receipt now, the answer later as a message quoting the question;
+> `pending`, `cancel`), **exact reply links** to any recent message (plain sends never answer a question),
+> and a private **thread journal** with a read-only `/intercom-threads` viewer. Shipped versions are tagged
+> `duckwerks-<version>`; packaging, checks and rollback live in TheDuckwerks/duckwerks-config
+> `pi/intercom/`. Not published to npm.
   <img src="banner.png" alt="pi-intercom" width="1100">
 </p>
 
