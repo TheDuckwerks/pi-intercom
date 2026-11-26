@@ -23,6 +23,17 @@ import type { DeliveryState, SessionInfo, Message, BrokerMessage, ExtensionCapab
 import { ExtensionStateManager } from "./extension-state.ts";
 import { assertNoLiveBroker } from "./runtime-claim.ts";
 import { resolveHerdrLocations } from "../herdr-location.ts";
+import { ThreadJournal } from "./thread-journal.ts";
+
+const threadJournal = new ThreadJournal();
+// Operator-history failures must be visible without changing message delivery.
+function journal(action: () => void): void {
+  try { action(); } catch (error) { console.error("[intercom] Thread history unavailable:", error); }
+}
+function journalStatus(fromKey: string, id: string, status: string, detail?: string): void {
+  const [scope] = JSON.parse(fromKey) as [string | null, string];
+  journal(() => threadJournal.status(scope ?? undefined, id, status, detail));
+}
 
 const INTERCOM_DIR = getIntercomDirPath();
 const LISTEN_TARGET = getBrokerListenTarget();
@@ -735,7 +746,9 @@ class IntercomBroker {
         const brokerReceivedAt = Date.now();
         this.pruneAskEdges();
         this.pruneMessageReceiptRoutes(brokerReceivedAt);
-        const replyEdge = message.replyTo ? this.askEdges.get(message.replyTo) : undefined;
+        // Conversation links accept recent messages as well as unanswered asks.
+        // Both maps carry validated pool-scoped participant keys.
+        const replyEdge = message.replyTo ? this.askEdges.get(message.replyTo) ?? this.messageReceiptRoutes.get(message.replyTo) : undefined;
 
         const hasTargetId = clientMessage.targetId !== undefined;
         const hasTargetEpoch = clientMessage.targetEpoch !== undefined;
@@ -771,7 +784,7 @@ class IntercomBroker {
         const targets = this.findSessions(clientMessage.to, fromSession.scopeId);
         if (targets.length === 1) {
           if (message.replyTo && !replyEdge) {
-            this.writeDeliveryFailure(socket, message.id, "Reply target does not match a pending ask", "E_REPLY_TARGET");
+            this.writeDeliveryFailure(socket, message.id, "Reply target is not a known recent message in this pool", "E_REPLY_TARGET");
             break;
           }
           const target = targets[0];
@@ -791,11 +804,7 @@ class IntercomBroker {
             break;
           }
           if (message.expectsReply) {
-            const reverseEdge = Array.from(this.askEdges.entries()).find(([edgeMessageId, edge]) => edgeMessageId !== message.replyTo && edge.from === target.key && edge.to === currentKey);
-            if (reverseEdge) {
-              this.writeDeliveryFailure(socket, message.id, "Mutual ask refused: target session is already waiting for a reply from this session.", "E_MUTUAL_ASK");
-              break;
-            }
+            // Public asks record an expectation; neither seat holds an execution wait.
             this.writePendingAskRecord(message, fromSession, target.info, brokerReceivedAt);
             this.askEdges.set(message.id, {
               from: currentKey,
@@ -841,7 +850,7 @@ class IntercomBroker {
         const disconnectedTargets = this.findDisconnectedSessions(clientMessage.to, fromSession.scopeId);
         if (disconnectedTargets.length === 1) {
           if (message.replyTo && !replyEdge) {
-            this.writeDeliveryFailure(socket, message.id, "Reply target does not match a pending ask", "E_REPLY_TARGET");
+            this.writeDeliveryFailure(socket, message.id, "Reply target is not a known recent message in this pool", "E_REPLY_TARGET");
             break;
           }
           const disconnectedTarget = disconnectedTargets[0]!;
@@ -859,7 +868,7 @@ class IntercomBroker {
             break;
           }
           if (message.expectsReply) {
-            this.writeDeliveryFailure(socket, message.id, "Target session is not currently connected; blocking asks are not queued", "E_TARGET_DISCONNECTED");
+            this.writeDeliveryFailure(socket, message.id, "Target session is not currently connected; questions require a connected recipient", "E_TARGET_DISCONNECTED");
             break;
           }
           const liveMailboxTarget = this.findUniqueLiveSessionForDisconnectedSession(disconnectedTarget, currentKey);
@@ -907,6 +916,9 @@ class IntercomBroker {
         const sender = route ? this.sessions.get(route.from) : undefined;
         if (route?.to === currentKey && receiver?.socket === socket && RECEIPT_PROOF_STATUSES.has(clientMessage.receipt.status)) {
           this.confirmPendingReceipt(this.deliveryRecordKey(route.from, clientMessage.receipt.messageId), socket);
+        }
+        if (route?.to === currentKey && receiver?.socket === socket) {
+          journal(() => threadJournal.status(receiver.scopeId, clientMessage.receipt.messageId, clientMessage.receipt.status, clientMessage.receipt.detail));
         }
         if (route?.to === currentKey && receiver?.socket === socket && sender) {
           writeMessage(sender.socket, {
@@ -1131,6 +1143,7 @@ class IntercomBroker {
       this.messageReceiptRoutes.delete(evicted.message.id);
       this.updateDeliveryRecord(evicted.fromKey, evicted.message.id, "failed", "Mailbox capacity evicted the delivery", "E_DELIVERY_EVICTED");
     }
+    journal(() => threadJournal.message(from.scopeId, from.info, target.info, { ...message, brokerReceivedAt }));
     this.mailboxMessages.push({
       from: { ...from.info },
       fromKey: from.key,
@@ -1160,6 +1173,8 @@ class IntercomBroker {
   // A receiver that promised receipts must confirm before the sender hears "delivered":
   // a socket whose process died still accepts writes.
   private completeSocketDelivery(senderSocket: net.Socket, fromKey: string, scopeId: string | undefined, target: ConnectedSession, message: Message, fingerprint: string): void {
+    const sender = this.sessions.get(fromKey);
+    if (sender) journal(() => threadJournal.message(scopeId, sender.info, target.info, message));
     if (!target.acknowledgesReceipts) {
       this.releaseReplyEdge(message.replyTo, scopeId);
       this.recordDelivery(fromKey, message.id, fingerprint, "socket_delivered");
@@ -1254,6 +1269,7 @@ class IntercomBroker {
   }
 
   private recordDelivery(fromSessionId: string, messageId: string, fingerprint: string, state: DeliveryState, reason?: string, code?: string, retryable = false): void {
+    journalStatus(fromSessionId, messageId, state, reason);
     this.pruneDeliveryRecords();
     while (this.deliveryRecords.size >= MAX_DELIVERY_RECORDS) {
       const oldest = this.deliveryRecords.keys().next().value;
@@ -1279,6 +1295,7 @@ class IntercomBroker {
   private updateDeliveryRecord(fromSessionId: string, messageId: string, state: DeliveryState, reason?: string, code?: string): void {
     const record = this.deliveryRecords.get(this.deliveryRecordKey(fromSessionId, messageId));
     if (!record) return;
+    journalStatus(fromSessionId, messageId, state, reason);
     record.state = state;
     record.reason = reason;
     record.code = code;

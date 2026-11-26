@@ -1,6 +1,6 @@
 {
   "name": "pi-intercom",
-  "version": "0.18.0",
+  "version": "0.18.0-duck.5",
   "license": "MIT",
   "type": "module",
   "main": "index.ts",
@@ -24,6 +24,7 @@
     "idle-wake.ts",
     "project-agent.ts",
     "reply-tracker.ts",
+    "question-tracker.ts",
     "broker/**/*.ts",
     "ui/**/*.ts",
     "skills/**/*"

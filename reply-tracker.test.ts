@@ -45,7 +45,7 @@ test("reply resolves from single pending ask without current turn context", () =
   assert.equal(tracker.resolveReplyTarget({}, 1001).message.id, "ask-1");
 });
 
-test("reply answers the ask, not an earlier message that started no turn", () => {
+test("a turn with both a send and ask needs an explicit parent instead of guessing",  () => {
   const tracker = new ReplyTracker();
   const fyi = tracker.recordIncomingMessage(createSession("fyi-id", "fyi"), createMessage("fyi-1", "FYI", false), 1000);
   tracker.queueTurnContext(fyi);
@@ -53,7 +53,8 @@ test("reply answers the ask, not an earlier message that started no turn", () =>
   tracker.queueTurnContext(ask);
   tracker.beginTurn(1002);
 
-  assert.equal(tracker.resolveReplyTarget({}, 1003).message.id, "ask-1");
+  assert.throws(() => tracker.resolveReplyTarget({}, 1003), /Multiple inbound messages/);
+  assert.equal(tracker.resolveReplyTarget({ replyTo: "ask-1" }, 1003).message.id, "ask-1");
 
   tracker.markReplied("ask-1");
   tracker.endTurn();
@@ -67,7 +68,7 @@ test("reply needs a target when several asks arrive before one turn", () => {
   tracker.queueTurnContext(tracker.recordIncomingMessage(createSession("reviewer-id", "reviewer"), createMessage("ask-2", "Second"), 1001));
   tracker.beginTurn(1002);
 
-  assert.throws(() => tracker.resolveReplyTarget({}, 1003), /Multiple pending asks — specify `to`/);
+  assert.throws(() => tracker.resolveReplyTarget({}, 1003), /Multiple inbound messages/);
 });
 
 test("reply with to resolves matching pending ask", () => {
@@ -115,7 +116,7 @@ test("explicit to overrides the current turn context", () => {
   tracker.beginTurn(1002);
 
   assert.equal(tracker.resolveReplyTarget({ to: "reviewer" }, 1003).message.id, "ask-2");
-  assert.throws(() => tracker.resolveReplyTarget({ to: "missing" }, 1003), /No pending ask from/);
+  assert.throws(() => tracker.resolveReplyTarget({ to: "missing" }, 1003), /No recent inbound message from/);
 });
 
 test("active ask context flags non-reply sends to a different target", () => {

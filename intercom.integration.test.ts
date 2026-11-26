@@ -243,7 +243,10 @@ function createExtensionHarness(sessionName: string | (() => string) = "child-wo
     cwd: repoDir,
     mode: options.mode ?? (options.hasUI ? "tui" : "print"),
     model: { id: "child-model" },
-    sessionManager: { getSessionId: () => typeof options.sessionId === "function" ? options.sessionId() : options.sessionId ?? "session-child-test" },
+    sessionManager: {
+      getSessionId: () => typeof options.sessionId === "function" ? options.sessionId() : options.sessionId ?? "session-child-test",
+      getBranch: () => entries.map(entry => ({ type: "custom", customType: entry.type, data: entry.data })),
+    },
     isIdle: options.isIdle ?? (() => true),
     hasUI: options.hasUI ?? false,
     abort: options.abort ?? (() => undefined),
@@ -539,7 +542,7 @@ async function waitForReplyMessage(messages: Message[], messageId: string, timeo
 }
 
 function pendingAskRecordPath(messageId: string): string {
-  return path.join(sharedHomeDir, ".pi", "agent", "intercom", "pending-asks", `${encodeURIComponent(messageId)}.json`);
+  return path.join(path.dirname(getConfigPath()), "pending-asks", `${encodeURIComponent(messageId)}.json`);
 }
 
 function readPendingAskRecord(messageId: string): Record<string, unknown> {
@@ -1335,6 +1338,27 @@ test("broker owns local trust metadata instead of trusting registration payloads
   }
 });
 
+test("ordinary-message replies and followups preserve links and reject wrong participants or pools", { concurrency: false }, async () => {
+  const { planner, orchestrator, cleanup } = await setupClients();
+  const outsider = new IntercomClient();
+  const otherPlanner = new IntercomClient();
+  const otherOrchestrator = new IntercomClient();
+  try {
+    await outsider.connect({ name: "outsider", cwd: repoDir, model: "fixture", pid: process.pid, startedAt: 1, lastActivity: 1 });
+    assert.equal((await planner.send(orchestrator.sessionId!, { messageId: "plain-parent", text: "An update, not a blocking question." })).delivered, true);
+    const reply = await orchestrator.send(planner.sessionId!, { messageId: "plain-answer", text: "A reply to a send.", replyTo: "plain-parent" });
+    assert.equal(reply.delivered, true);
+    assert.equal((await planner.send(orchestrator.sessionId!, { text: "And a reply to that reply.", replyTo: "plain-answer" })).delivered, true);
+    assert.equal((await outsider.send(planner.sessionId!, { text: "Forged sender", replyTo: "plain-parent" })).code, "E_REPLY_TARGET");
+    assert.equal((await orchestrator.send(outsider.sessionId!, { text: "Wrong recipient", replyTo: "plain-parent" })).code, "E_REPLY_TARGET");
+    await connectClientWithScope(otherPlanner, "private", "private-planner", planner.sessionId!);
+    await connectClientWithScope(otherOrchestrator, "private", "private-orchestrator", orchestrator.sessionId!);
+    assert.equal((await otherOrchestrator.send(otherPlanner.sessionId!, { text: "Wrong pool", replyTo: "plain-parent" })).code, "E_REPLY_TARGET");
+  } finally {
+    await outsider.disconnect(); await otherPlanner.disconnect(); await otherOrchestrator.disconnect(); await cleanup();
+  }
+});
+
 test("broker rejects unknown replyTo values instead of delivering forged replies", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
 
@@ -1344,7 +1368,7 @@ test("broker rejects unknown replyTo values instead of delivering forged replies
       replyTo: "not-a-pending-ask",
     });
     assert.equal(result.delivered, false);
-    assert.match(result.reason ?? "", /pending ask/i);
+    assert.match(result.reason ?? "", /known recent message/i);
   } finally {
     await cleanup();
   }
@@ -1582,8 +1606,8 @@ test("stable-ID replacement preserves old ask edges and ignores stale cancels", 
       text: "Can I ask while replacement waits?",
       expectsReply: true,
     });
-    assert.equal(reverseWhileReplacementWaits.delivered, false);
-    assert.match(reverseWhileReplacementWaits.reason ?? "", /Mutual ask refused/);
+    assert.equal(reverseWhileReplacementWaits.delivered, true);
+    assert.equal(existsSync(pendingAskRecordPath("replacement-ask-edge")), true, "stale endpoint cancellation cannot withdraw a new endpoint question");
   } finally {
     first.socket.destroy();
     await replacement.disconnect().catch(() => undefined);
@@ -1778,7 +1802,7 @@ test("intercom ask to an unknown target reports the diagnostic and keeps queuein
     const result = await intercomTool.execute("ask-void-target", { action: "ask", to: "zzz-void-target", message: "nobody home" }, new AbortController().signal, undefined, harness.ctx);
     assert.equal(result.details?.error, true);
     assert.match(result.content[0]?.text ?? "", /No connected session matches "zzz-void-target"/);
-    assert.match(result.content[0]?.text ?? "", /Blocking asks are not queued/);
+    assert.match(result.content[0]?.text ?? "", /Questions require a connected recipient/);
   } finally {
     await harness.emitLifecycle("session_shutdown");
     await cleanup();
@@ -2012,10 +2036,16 @@ test("intercom-pool moves a running session between pools", { concurrency: false
       const askReceived = once(poolPeer, "message") as Promise<[SessionInfo, Message]>;
       const ask = run("pool-ask", { action: "ask", to: "pool-peer", message: "Ready?" });
       const [, askMessage] = await askReceived;
+      const askReceipt = await ask;
       await poolCommand("default", harness.ctx);
-      assert.match(notifications.at(-1) ?? "", /Cannot switch intercom pool while waiting for a reply/);
+      assert.equal(notifications.at(-1), "Joined intercom pool: default");
+      assert.equal(askReceipt.details?.asynchronous, true);
+      assert.equal((await run("pending-default", { action: "pending" })).details?.outbound, 0);
+      await poolCommand("review", harness.ctx);
+      assert.equal((await run("pending-review", { action: "pending" })).details?.outbound, 1);
       assert.equal((await poolPeer.send(worker.id, { text: "Yes.", replyTo: askMessage.id })).delivered, true);
-      assert.match((await ask).content[0]?.text ?? "", /Yes\./);
+      await waitForCondition(() => harness.sentMessages.length === 1, "reply in original pool");
+      assert.equal((await run("pending-answered", { action: "pending" })).details?.outbound, 0);
 
       await poolCommand("default", harness.ctx);
       await waitForSessionId(planner, worker.id);
@@ -3810,41 +3840,37 @@ test("child supervisor blocking request to an offline stable supervisor id is no
   }
 });
 
-test("regular intercom asks fail safely when started concurrently", { concurrency: false }, async () => {
+test("concurrent asks return before replies, track independent questions and inject correlated answers", { concurrency: false }, async () => {
   const { default: piIntercomExtension } = await import("./index.ts");
   const { orchestrator, cleanup } = await setupClients();
-
+  const harness = createExtensionHarness("regular-ask-worker", { hasUI: true });
   try {
-    const harness = createExtensionHarness("regular-ask-worker");
     piIntercomExtension(harness.pi as never);
     await harness.emitLifecycle("session_start");
     await waitForSessionByName(orchestrator, "regular-ask-worker");
-    const intercomTool = harness.tools.find((tool) => tool.name === "intercom")!;
-
-    const firstMessage = once(orchestrator, "message") as Promise<[SessionInfo, Message]>;
-    const firstAsk = intercomTool.execute("ask-1", { action: "ask", to: "orchestrator", message: "First?" }, new AbortController().signal, undefined, harness.ctx);
-    const secondAsk = intercomTool.execute("ask-2", { action: "ask", to: "orchestrator", message: "Second?" }, new AbortController().signal, undefined, harness.ctx);
-    const [from, askMessage] = await firstMessage;
-    assert.equal(askMessage.expectsReply, true);
-
-    const earlyResults = await Promise.race([
-      Promise.all([firstAsk, secondAsk]),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 100)),
-    ]);
-    assert.equal(earlyResults, null);
-
-    const pendingResult = await Promise.race([firstAsk, secondAsk]);
-    assert.equal(pendingResult.details?.error, true);
-    assert.match(pendingResult.content[0]?.text ?? "", /Already waiting/);
-
-    const reply = await orchestrator.send(from.id, { text: "First answer.", replyTo: askMessage.id });
-    assert.equal(reply.delivered, true);
-
-    const results = await Promise.all([firstAsk, secondAsk]);
-    assert.equal(results.filter((result) => result.details?.error === true).length, 1);
-    assert.equal(results.filter((result) => /First answer/.test(result.content[0]?.text ?? "")).length, 1);
-    await harness.emitLifecycle("session_shutdown");
+    const tool = harness.tools.find(tool => tool.name === "intercom")!;
+    const received: Array<[SessionInfo, Message]> = [];
+    orchestrator.on("message", (from, message) => received.push([from, message]));
+    const results = await Promise.all(["First?", "Second?"].map((message, i) =>
+      tool.execute("ask-" + i, { action: "ask", to: "orchestrator", message }, new AbortController().signal, undefined, harness.ctx)));
+    assert(results.every(result => result.details?.delivered === true && result.details?.asynchronous === true));
+    await waitForCondition(() => received.length === 2, "both questions arrived");
+    const pending = () => tool.execute("pending", { action: "pending" }, new AbortController().signal, undefined, harness.ctx);
+    assert.equal((await pending()).details?.outbound, 2);
+    // An unrelated update must not silently answer a question.
+    assert.equal((await orchestrator.send(received[0][0].id, { text: "Unrelated update." })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 1, "update injected");
+    assert.equal((await pending()).details?.outbound, 2);
+    assert.equal((await orchestrator.send(received[1][0].id, { text: "Second answer.", replyTo: received[1][1].id })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 2, "answer injected");
+    assert.match(harness.sentMessages[1].message.content ?? "", /Second\?/);
+    assert.match(harness.sentMessages[1].message.content ?? "", /Second answer/);
+    assert.equal((await pending()).details?.outbound, 1);
+    assert.equal((await orchestrator.send(received[0][0].id, { text: "First answer.", replyTo: received[0][1].id })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 3, "first answer injected");
+    assert.equal((await pending()).details?.outbound, 0);
   } finally {
+    await harness.emitLifecycle("session_shutdown");
     await cleanup();
   }
 });
@@ -3946,7 +3972,7 @@ test("broker removes a pending ask record during timeout pruning", { concurrency
   }
 });
 
-test("broker refuses reverse mutual asks until the original ask is answered", { concurrency: false }, async () => {
+test("broker allows independent questions in both directions without blocking either seat", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
 
   try {
@@ -3962,8 +3988,9 @@ test("broker refuses reverse mutual asks until the original ask is answered", { 
       text: "Can you decide instead?",
       expectsReply: true,
     });
-    assert.equal(reverseAsk.delivered, false);
-    assert.match(reverseAsk.reason ?? "", /Mutual ask refused/);
+    assert.equal(reverseAsk.delivered, true);
+    assert.equal(existsSync(pendingAskRecordPath("planner-to-orchestrator")), true);
+    assert.equal(existsSync(pendingAskRecordPath("orchestrator-to-planner")), true);
 
     const plainSend = await orchestrator.send(planner.sessionId!, { text: "Plain update still works." });
     assert.equal(plainSend.delivered, true);
@@ -4016,14 +4043,13 @@ test("a reply can start a new reverse ask", { concurrency: false }, async () => 
       text: "Can I ask while you wait?",
       expectsReply: true,
     });
-    assert.equal(plannerReverseAsk.delivered, false);
-    assert.match(plannerReverseAsk.reason ?? "", /Mutual ask refused/);
+    assert.equal(plannerReverseAsk.delivered, true);
   } finally {
     await cleanup();
   }
 });
 
-test("failed replies do not clear broker mutual-ask edges", { concurrency: false }, async () => {
+test("failed replies do not resolve outstanding question records", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
 
   try {
@@ -4047,8 +4073,8 @@ test("failed replies do not clear broker mutual-ask edges", { concurrency: false
       text: "Can I ask now?",
       expectsReply: true,
     });
-    assert.equal(reverseAsk.delivered, false);
-    assert.match(reverseAsk.reason ?? "", /Mutual ask refused/);
+    assert.equal(reverseAsk.delivered, true);
+    assert.equal(existsSync(pendingAskRecordPath("planner-to-orchestrator-missing-reply")), true);
 
     const deliveredReply = await orchestrator.send(planner.sessionId!, {
       messageId: "reply-to-planner",
@@ -4056,6 +4082,7 @@ test("failed replies do not clear broker mutual-ask edges", { concurrency: false
       replyTo: "planner-to-orchestrator-missing-reply",
     });
     assert.equal(deliveredReply.delivered, true);
+    assert.equal(existsSync(pendingAskRecordPath("planner-to-orchestrator-missing-reply")), false);
 
     const nextAsk = await orchestrator.send(planner.sessionId!, {
       messageId: "reverse-after-delivered-reply",
@@ -4068,7 +4095,7 @@ test("failed replies do not clear broker mutual-ask edges", { concurrency: false
   }
 });
 
-test("regular intercom ask timeout reports message id and delivery state", { concurrency: false }, async () => {
+test("asynchronous questions become stale without a blocking timeout and still accept late answers", { concurrency: false }, async () => {
   const previousTimeout = process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
   process.env.PI_INTERCOM_ASK_TIMEOUT_MS = "50";
   const { default: piIntercomExtension } = await import("./index.ts");
@@ -4086,12 +4113,18 @@ test("regular intercom ask timeout reports message id and delivery state", { con
 
     const result = await intercomTool.execute("ask-timeout", { action: "ask", to: "timeout-target", message: "Will this time out?" }, new AbortController().signal, undefined, senderHarness.ctx);
 
-    assert.equal(result.details?.error, true);
-    assert.equal(result.details?.deliveryState, "injected");
-    assert.match(result.content[0]?.text ?? "", new RegExp(String(result.details?.messageId)));
-    assert.match(result.content[0]?.text ?? "", /Last known delivery state: injected/);
-    assert.match(result.content[0]?.text ?? "", /not cancellation/);
+    assert.equal(result.details?.asynchronous, true);
+    assert.equal(result.details?.awaitingReply, true);
     assert.equal(receiverHarness.sentMessages.length, 1);
+    await new Promise(resolve => setTimeout(resolve, 75));
+    const pending = await intercomTool.execute("stale", { action: "pending" }, new AbortController().signal, undefined, senderHarness.ctx);
+    assert.match(pending.content[0].text, /stale \(no automatic retry\)/);
+    const receiverTool = receiverHarness.tools.find(t => t.name === "intercom")!;
+    const answer = await receiverTool.execute("late-answer", { action: "reply", replyTo: result.details?.messageId, message: "Late but valid." }, new AbortController().signal, undefined, receiverHarness.ctx);
+    assert.equal(answer.details?.delivered, true);
+    await waitForCondition(() => senderHarness.sentMessages.length === 1, "late answer injected");
+    assert.match(senderHarness.sentMessages[0].message.content ?? "", /Will this time out/);
+    assert.equal((await intercomTool.execute("answered", { action: "pending" }, new AbortController().signal, undefined, senderHarness.ctx)).details?.outbound, 0);
   } finally {
     if (previousTimeout === undefined) {
       delete process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
@@ -4104,7 +4137,7 @@ test("regular intercom ask timeout reports message id and delivery state", { con
   }
 });
 
-test("regular intercom ask cancellation clears broker mutual-ask edge", { concurrency: false }, async () => {
+test("async asks require explicit cancellation rather than a later tool-signal abort", { concurrency: false }, async () => {
   const { default: piIntercomExtension } = await import("./index.ts");
   const { orchestrator, cleanup } = await setupClients();
 
@@ -4121,8 +4154,12 @@ test("regular intercom ask cancellation clears broker mutual-ask edge", { concur
     await cancelledMessage;
     controller.abort();
     const cancelledResult = await cancelledResultPromise;
-    assert.equal(cancelledResult.details?.error, true);
-    assert.match(cancelledResult.content[0]?.text ?? "", /Cancelled/);
+    assert.equal(cancelledResult.details?.asynchronous, true);
+    const pending = () => intercomTool.execute("pending", { action: "pending" }, new AbortController().signal, undefined, harness.ctx);
+    assert.equal((await pending()).details?.outbound, 1, "aborting a completed call must not withdraw its question");
+    const withdrawn = await intercomTool.execute("withdraw", { action: "cancel", messageId: cancelledResult.details?.messageId }, new AbortController().signal, undefined, harness.ctx);
+    assert.equal(withdrawn.details?.delivered, true);
+    assert.equal((await pending()).details?.outbound, 0);
 
     const reverseAsk = await orchestrator.send(worker.id, {
       messageId: "reverse-after-cancel",
@@ -4286,7 +4323,7 @@ test("intercom reply sends attachments", { concurrency: false }, async () => {
   }
 });
 
-test("intercom send refuses a different target during an active inbound ask turn", { concurrency: false }, async () => {
+test("independent sends remain possible while an inbound question awaits an answer", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
   const { default: piIntercomExtension } = await import("./index.ts");
   const harness = createExtensionHarness("cwd-reply-worker");
@@ -4314,9 +4351,10 @@ test("intercom send refuses a different target during an active inbound ask turn
       message: "This was meant as the ask answer.",
     }, new AbortController().signal, undefined, harness.ctx);
 
-    assert.equal(result.details?.error, true);
-    assert.equal(result.details?.replyTo, "cwd-hierarchy-ask");
-    assert.match(result.content[0]?.text ?? "", /Refusing non-reply send to "orchestrator"/);
+    assert.equal(result.details?.delivered, true);
+    assert.equal(result.details?.replyTo, undefined);
+    const pending = await intercomTool.execute("pending", { action: "pending" }, new AbortController().signal, undefined, harness.ctx);
+    assert.equal(pending.details?.inbound, 1, "independent work doesn't answer the question");
   } finally {
     await harness.emitLifecycle("session_shutdown");
     await cleanup();
@@ -4356,7 +4394,7 @@ test("intercom reply targets one of multiple pending asks by short session ID", 
   }
 });
 
-test("a short-ID reply unblocks the original ask when another ask is pending", { concurrency: false }, async () => {
+test("a short-ID reply resolves only its original asynchronous question", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
   const { default: piIntercomExtension } = await import("./index.ts");
   const askerHarness = createExtensionHarness("short-id-asker", { sessionId: "asker123-session" });
@@ -4393,8 +4431,10 @@ test("a short-ID reply unblocks the original ask when another ask is pending", {
     assert.equal(reply.details?.delivered, true, reply.content.map((part) => part.text).join("\n"));
 
     const result = await originalAsk;
-    assert.doesNotMatch(result.content[0]?.text ?? "", /No reply from/);
-    assert.match(result.content[0]?.text ?? "", /No work is pending/);
+    assert.equal(result.details?.asynchronous, true);
+    await waitForCondition(() => askerHarness.sentMessages.length === 1, "correlated answer injected");
+    assert.match(askerHarness.sentMessages[0].message.content ?? "", /No work is pending/);
+    assert.equal((await askerTool.execute("outgoing", { action: "pending" }, new AbortController().signal, undefined, askerHarness.ctx)).details?.outbound, 0);
 
     const pending = await replierTool.execute("remaining-pending", { action: "pending" }, new AbortController().signal, undefined, replierHarness.ctx);
     assert.match(pending.content[0]?.text ?? "", /another-pending-ask/);
@@ -4458,7 +4498,7 @@ test("broker rejects blocking asks to disconnected targets", { concurrency: fals
     });
     assert.equal(result.delivered, false);
     assert.match(result.reason ?? "", /not currently connected/);
-    assert.match(result.reason ?? "", /not queued/);
+    assert.match(result.reason ?? "", /connected recipient/);
   } finally {
     await cleanup();
   }
@@ -5071,7 +5111,7 @@ test("presence carries context usage to peers, and an explicit null clears a sta
   }
 });
 
-test("public send infers a reply from the sole pending ask, resolves the waiter, and dismisses it", { concurrency: false }, async () => {
+test("explicit reply to a tracked question preserves its link and resolves only that expectation", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
   const { default: piIntercomExtension } = await import("./index.ts");
   const harness = createExtensionHarness("infer-send-worker");
@@ -5088,7 +5128,7 @@ test("public send infers a reply from the sole pending ask, resolves the waiter,
     const intercomTool = harness.tools.find((tool) => tool.name === "intercom")!;
     const replyReceived = waitForReply(planner, askId);
     const result = await intercomTool.execute("infer-send", {
-      action: "send",
+      action: "reply",
       to: "planner",
       message: "Ship it.",
     }, new AbortController().signal, undefined, harness.ctx);
@@ -5096,7 +5136,7 @@ test("public send infers a reply from the sole pending ask, resolves the waiter,
     assert.notEqual(result.details?.error, true);
     assert.equal(result.details?.delivered, true);
     assert.equal(result.details?.replyTo, askId);
-    assert.match(result.content[0]?.text ?? "", /Reply sent to planner \(inferred from pending ask\)/);
+    assert.match(result.content[0]?.text ?? "", /Reply sent to planner/);
 
     const reply = await replyReceived;
     assert.equal(reply.message.content.text, "Ship it.");
@@ -5106,14 +5146,14 @@ test("public send infers a reply from the sole pending ask, resolves the waiter,
     assert.equal((sentEntry?.data as { message: { replyTo?: string } }).message.replyTo, askId);
 
     const pending = await intercomTool.execute("pending-after-infer", { action: "pending" }, new AbortController().signal, undefined, harness.ctx);
-    assert.equal(pending.content[0]?.text, "No unresolved inbound asks.");
+    assert.equal(pending.details?.inbound, 0);
   } finally {
     await harness.emitLifecycle("session_shutdown");
     await cleanup();
   }
 });
 
-test("an intentional unrelated public notification during a sole pending ask is still inferred as its reply", { concurrency: false }, async () => {
+test("an unrelated public notification does not answer the sole pending question", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
   const { default: piIntercomExtension } = await import("./index.ts");
   const harness = createExtensionHarness("notify-during-ask-worker");
@@ -5128,27 +5168,27 @@ test("an intentional unrelated public notification during a sole pending ask is 
     await new Promise((resolve) => setTimeout(resolve, 50));
 
     const intercomTool = harness.tools.find((tool) => tool.name === "intercom")!;
-    const replyReceived = waitForReply(planner, askId);
-    // Unrelated to the ask's content — proves the accepted trade-off: any public
-    // send to the sole pending asker is reclassified as its answer.
+    const replyReceived = once(planner, "message") as Promise<[SessionInfo, Message]>;
+    // An unrelated notification is never reclassified as an answer.
     const result = await intercomTool.execute("notify-during-ask", {
       action: "send",
       to: "planner",
       message: "Deploying build 42 now.",
     }, new AbortController().signal, undefined, harness.ctx);
 
-    assert.equal(result.details?.replyTo, askId);
-    assert.match(result.content[0]?.text ?? "", /inferred from pending ask/);
-    const reply = await replyReceived;
-    assert.equal(reply.message.content.text, "Deploying build 42 now.");
-    assert.equal(reply.message.replyTo, askId);
+    assert.equal(result.details?.replyTo, undefined);
+    assert.match(result.content[0]?.text ?? "", /Message sent/);
+    const [, received] = await replyReceived;
+    assert.equal(received.content.text, "Deploying build 42 now.");
+    assert.equal(received.replyTo, undefined);
+    assert.equal((await intercomTool.execute("still-pending", { action: "pending" }, new AbortController().signal, undefined, harness.ctx)).details?.inbound, 1);
   } finally {
     await harness.emitLifecycle("session_shutdown");
     await cleanup();
   }
 });
 
-test("confirmSend still gates an inferred reply; cancellation preserves the pending ask", { concurrency: false }, async () => {
+test("confirmSend still gates an ordinary send; cancellation preserves the pending ask", { concurrency: false }, async () => {
   await withConfirmSendEnabled(async () => {
     const { planner, orchestrator, cleanup } = await setupClients();
     const { default: piIntercomExtension } = await import("./index.ts");
@@ -5254,7 +5294,7 @@ test("confirmSend decline blocks explicit cross-machine transport after fail-clo
   });
 });
 
-test("contact_supervisor progress_update stays unthreaded despite a pending ask; a later inferred send resolves it", { concurrency: false }, async () => {
+test("contact_supervisor progress stays unthreaded; an explicit reply resolves the question", { concurrency: false }, async () => {
   const { orchestrator, cleanup } = await setupClients();
 
   try {
@@ -5287,7 +5327,7 @@ test("contact_supervisor progress_update stays unthreaded despite a pending ask;
       assert.match(pendingAfterUpdate.content[0]?.text ?? "", /boundary-ask-1/);
 
       const replyReceived = waitForReply(orchestrator, askId);
-      const sendResult = await intercomTool.execute("infer-after-update", { action: "send", to: "orchestrator", message: "No blockers." }, new AbortController().signal, undefined, harness.ctx);
+      const sendResult = await intercomTool.execute("infer-after-update", { action: "reply", replyTo: askId, message: "No blockers." }, new AbortController().signal, undefined, harness.ctx);
       assert.equal(sendResult.details?.replyTo, askId);
       const reply = await replyReceived;
       assert.equal(reply.message.replyTo, askId);
@@ -5490,7 +5530,7 @@ test("intercom ask fails fast when the target is not connected", { concurrency: 
   }
 });
 
-test("send falls back to an exact stored ID or name for a disconnected asker but never guesses from an ID prefix", { concurrency: false }, async () => {
+test("explicit reply links support an exact disconnected target while a plain prefix never answers its question",  { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
   const { default: piIntercomExtension } = await import("./index.ts");
   const harness = createExtensionHarness("disconnected-asker-worker");
@@ -5525,9 +5565,10 @@ test("send falls back to an exact stored ID or name for a disconnected asker but
     const exactResult = await intercomTool.execute("send-exact-id", {
       action: "send",
       to: originalPlannerId,
+      replyTo: askId,
       message: "Reconnect and see this.",
     }, new AbortController().signal, undefined, harness.ctx);
-    assert.match(exactResult.content[0]?.text ?? "", /inferred from pending ask/);
+    assert.match(exactResult.content[0]?.text ?? "", /waiting in the broker mailbox/);
     assert.equal(exactResult.details?.replyTo, askId);
 
     await replacement.connect({ name: "planner", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() });
@@ -5535,7 +5576,7 @@ test("send falls back to an exact stored ID or name for a disconnected asker but
     assert.equal(queuedMessage.message.replyTo, askId);
 
     const pendingAfterExact = await intercomTool.execute("pending-after-exact-id", { action: "pending" }, new AbortController().signal, undefined, harness.ctx);
-    assert.equal(pendingAfterExact.content[0]?.text, "No unresolved inbound asks.");
+    assert.equal(pendingAfterExact.details?.inbound, 0);
 
     await replacement.disconnect().catch(() => undefined);
   } finally {
@@ -5544,7 +5585,7 @@ test("send falls back to an exact stored ID or name for a disconnected asker but
   }
 });
 
-test("failed delivery from an inferred reply preserves the pending ask", { concurrency: false }, async () => {
+test("failed ordinary sends preserve pending questions", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
   const impostor = new IntercomClient();
   const { default: piIntercomExtension } = await import("./index.ts");

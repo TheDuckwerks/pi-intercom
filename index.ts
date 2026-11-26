@@ -6,6 +6,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { IntercomClient, IntercomSessionHeldError, type SendResult } from "./broker/client.ts";
 import { spawnBrokerIfNeeded } from "./broker/spawn.ts";
 import { SessionListOverlay, type SessionListSelection } from "./ui/session-list.ts";
+import { ThreadsOverlay, conversationReader } from "./ui/threads.ts";
 import { HandoverPicker, type HandoverPickerResult, type RemoteSessionLister } from "./ui/handover-picker.ts";
 import { ComposeOverlay, type ComposeResult } from "./ui/compose.ts";
 import { InlineMessageComponent } from "./ui/inline-message.ts";
@@ -30,6 +31,7 @@ import {
   type IntercomSessionIdentityRequestV1,
 } from "./extension-api.ts";
 import { ReplyTracker } from "./reply-tracker.ts";
+import { QuestionTracker } from "./question-tracker.ts";
 import { homedir } from "node:os";
 import { join as joinPath, resolve as resolvePath } from "node:path";
 import { sameCwd } from "./cwd.ts";
@@ -93,6 +95,8 @@ interface DeliveryRequest {
   retryOf?: string;
   /** Handovers are always new messages and are not sent once the signal aborts. */
   handover?: boolean;
+  /** Public asks return a receipt immediately and track an expected answer. */
+  expectsReply?: boolean;
 }
 
 interface IntercomToolResult {
@@ -117,7 +121,6 @@ interface PrefixSend {
   noMatchText?: string;
 }
 
-const BLOCKING_ASK_GUIDANCE = "Blocking asks are not queued; use send for a non-blocking mailbox delivery or retry after the session reconnects.";
 
 interface OutboxTarget {
   id: string;
@@ -735,6 +738,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   }
   const activeTools = new Map<string, string>();
   const replyTracker = new ReplyTracker();
+  const questions = new QuestionTracker(getAskTimeoutMs());
 
   const seenInboundMessages = new Map<string, number>();
   const latestOutboundReceipts = new Map<string, { status: MessageReceiptStatus; timestamp: number; detail?: string }>();
@@ -776,6 +780,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   }
   function handleMessageControl(control: MessageControl): void {
     replyTracker.dismissPendingAsk(control.messageId);
+    pi.appendEntry("intercom_inbound_withdrawn", { id: control.messageId, scope: getIntercomScopeId() });
     const supersededDetail = control.supersededBy ? `superseded by ${control.supersededBy}` : undefined;
     if (dropHeldInboundMessage(control.messageId, control.action === "cancel"
       ? { status: "cancelled", detail: "dropped before injection" }
@@ -1318,14 +1323,13 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       return;
     }
     const injectedMessage = { ...entry.message, injectedAt: Date.now() };
-    const replyCommand = delivery === "steer" && entry.replyCommand && entry.message.expectsReply
-      ? `intercom({ action: "reply", replyTo: ${JSON.stringify(entry.message.id)}, message: "..." })`
-      : entry.replyCommand;
+    const replyCommand = entry.replyCommand;
     const deliveredEntry = { ...entry, message: injectedMessage, replyCommand };
     replyTracker.queueTurnContext({ from: entry.from, message: injectedMessage, receivedAt: Date.now() });
     const senderDisplay = injectedMessage.crossMachine
       ? `${relaySenderName(injectedMessage.crossMachine.origin)} · unverified cross-machine`
       : entry.from.name || entry.from.id.slice(0, 8);
+    const intent = entry.message.expectsReply ? "\n\nAnswer requested." : "\n\nInformational message; reply only if useful.";
     const replyInstruction = replyCommand ? `\n\nTo reply, use the intercom tool: ${replyCommand}` : "";
     const deliveryMetadata = formatInboundDeliveryMetadata(injectedMessage);
     const trigger = delivery === "trigger" && shouldTriggerInboundMessage(entry, forceTrigger);
@@ -1334,7 +1338,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     pi.sendMessage(
       {
         customType: "intercom_message",
-        content: `**From ${senderDisplay}** (${entry.from.cwd})${replyInstruction}\n\n_${deliveryMetadata}_\n\n${entry.bodyText}`,
+        content: `**From ${senderDisplay}** (${entry.from.cwd})${intent}${replyInstruction}\n\n_${deliveryMetadata}_\n\n${entry.bodyText}`,
         display: true,
         details: deliveredEntry,
       },
@@ -1431,15 +1435,22 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     const attachmentText = receivedMessage.content.attachments?.length
       ? formatAttachments(receivedMessage.content.attachments)
       : "";
-    const bodyText = `${receivedMessage.content.text}${attachmentText}`;
+    const originalQuestion = questions.answer(receivedMessage.replyTo, from.id, getIntercomScopeId());
+    if (originalQuestion) pi.appendEntry("intercom_question_answered", {
+      id: originalQuestion.id, from: from.id, scope: getIntercomScopeId(), replyId: receivedMessage.id,
+    });
+    const questionContext = originalQuestion
+      ? `Reply to your ${originalQuestion.state === "withdrawn" ? "withdrawn " : ""}question (${originalQuestion.id}):\n${originalQuestion.text}\n\nAnswer:\n`
+      : "";
+    const bodyText = `${questionContext}${receivedMessage.content.text}${attachmentText}`;
     const replyCommand = config.replyHint && receivedMessage.crossMachine
       ? `intercom({ action: "send", to: ${JSON.stringify(relaySenderName(receivedMessage.crossMachine.origin))}, message: "..." })`
-      : config.replyHint && receivedMessage.expectsReply
-        ? `intercom({ action: "reply", message: "..." })`
+      : config.replyHint
+        ? `intercom({ action: "reply", replyTo: ${JSON.stringify(receivedMessage.id)}, message: "..." })`
         : undefined;
     replyTracker.recordIncomingMessage(from, receivedMessage, receiverReceivedAt);
     emitMessageReceipt(receivedMessage.id, "acknowledged", "accepted by receiver");
-    const entry = { from, message: receivedMessage, replyCommand, bodyText };
+    const entry = { from, message: receivedMessage, replyCommand, bodyText, scope: getIntercomScopeId() };
     // Busy without an agent run cannot steer; manual compaction can discard an appended custom entry.
     if (heldInboundMessages.length > 0 || (!liveContext.isIdle() && (!agentRunning || (config.busyDelivery === "human-first" && liveContext.hasUI)))) {
       holdIncomingBrokerMessage(entry, liveContext, messageGeneration);
@@ -1825,6 +1836,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     const { to, cwd, openProjectPaneIfMissing, focus, message, attachments, replyTo, supersedes, retryOf } = request;
     try {
       const crossMachineTarget = Boolean(to?.includes("@"));
+      if (request.expectsReply && crossMachineTarget) return { content: [{ type: "text", text: "Questions are local-only; cross-machine asks are not supported." }], details: { error: true } };
+      if (signal?.aborted) return { content: [{ type: "text", text: "Cancelled before delivery." }], details: { error: true } };
       const crossMachineRestriction = explicitCrossMachineSendRestriction({
         to, cwd, openProjectPaneIfMissing, attachments, replyTo, supersedes, retryOf,
       });
@@ -1915,16 +1928,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
           details: { error: true },
         };
       }
-      const activeReplyMismatch = replyTo ? null : replyTracker.findActiveReplyTargetMismatch(sendTo);
-      if (activeReplyMismatch) {
-        const senderLabel = activeReplyMismatch.from.name || activeReplyMismatch.from.id;
-        return {
-          content: [{ type: "text", text: `This turn is responding to an intercom ask from "${senderLabel}". Use intercom({ action: "reply", message: "..." }) or set replyTo: "${activeReplyMismatch.message.id}". Refusing non-reply send to "${targetDisplay}" to avoid a misdirected reply.` }],
-          details: { error: true, replyTo: activeReplyMismatch.message.id },
-        };
-      }
-      const inferredAsk = replyTo || request.handover ? null : replyTracker.findUniquePendingAskFrom(sendTo);
-      const effectiveReplyTo = replyTo ?? inferredAsk?.message.id;
+      // A send is not implicitly an answer; only explicit links resolve expectations.
+      const effectiveReplyTo = replyTo;
       if (confirmSend && !(cwd && openProjectPaneIfMissing)) {
         const confirmed = await ctx.ui.confirm(
           "Send message",
@@ -1940,22 +1945,40 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       if (request.handover && signal?.aborted) {
         return { content: [{ type: "text", text: "Handover was cancelled before delivery." }], details: { error: true } };
       }
-      const { result, display, resolution, noMatchText } = await sendWithNamePrefixFallback(connectedClient, { rawTo: cwd ? "" : to!, firstTarget: sendTo, display: targetDisplay }, (attemptTo) => connectedClient.send(attemptTo, {
-        text: message,
-        attachments,
-        replyTo: effectiveReplyTo,
-        supersedes,
-        retryOf,
-      }));
+      const { result, display, resolution, noMatchText } = await sendWithNamePrefixFallback(connectedClient, { rawTo: cwd ? "" : to!, firstTarget: sendTo, display: targetDisplay }, async (attemptTo) => {
+        if (signal?.aborted) throw new Error("Cancelled before delivery");
+        const questionId = request.expectsReply ? randomUUID() : undefined;
+        const questionScope = getIntercomScopeId();
+        if (questionId) {
+          const question = { id: questionId, to: attemptTo, text: message, at: Date.now(), scope: questionScope, state: "awaiting" as const };
+          questions.record(question);
+          // Reserve before sending: an immediate reply may race the delivery receipt.
+          pi.appendEntry("intercom_question", question);
+        }
+        const sent = await connectedClient.send(attemptTo, {
+          text: message, attachments, replyTo: effectiveReplyTo, supersedes, retryOf,
+          expectsReply: request.expectsReply, messageId: questionId,
+        });
+        if (questionId && sent.delivered) {
+          questions.confirm(questionId, questionScope);
+          pi.appendEntry("intercom_question_confirmed", { id: questionId, scope: questionScope });
+        }
+        if (questionId && !sent.delivered && sent.outcomeKnown === true) {
+          questions.forget(questionId);
+          pi.appendEntry("intercom_question_failed", { id: questionId, scope: questionScope });
+        }
+        return sent;
+      });
       if (!result.delivered) {
         return {
-          content: [{ type: "text", text: noMatchText ?? `${undeliveredText(display, result)}${resolution}` }],
-          details: { ...deliveryDetails(result), ...(noMatchText ? { error: true } : {}) },
+          content: [{ type: "text", text: (noMatchText ?? `${undeliveredText(display, result)}${resolution}`) + (request.expectsReply ? " Questions require a connected recipient; use send for mailbox delivery." : "") }],
+          details: { ...deliveryDetails(result), ...((noMatchText || request.expectsReply) ? { error: true } : {}) },
         };
       }
       pi.appendEntry("intercom_sent", {
         to: display,
         message: { text: message, attachments, replyTo: effectiveReplyTo, supersedes, retryOf },
+        scope: getIntercomScopeId(),
         messageId: result.id,
         timestamp: Date.now(),
       });
@@ -1966,14 +1989,15 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         content: [{
           type: "text",
           text: result.delivery === "queued"
-            ? queuedText(display, inferredAsk ? "reply (inferred from pending ask)" : "message")
+            ? queuedText(display, "message")
             : target.projectPane
               ? `Opened Herdr project pane ${target.projectPane.paneId} for ${target.projectPane.projectRoot} and sent message to ${targetDisplay}`
-              : inferredAsk ? `Reply sent to ${targetDisplay} (inferred from pending ask)` : `Message sent to ${display}${resolution}`,
+              : request.expectsReply ? `Question sent to ${display}${resolution}. Awaiting an answer asynchronously; continue independent work or yield. The reply will arrive as a new message.` : `Message sent to ${display}${resolution}`,
         }],
         details: {
           ...deliveryDetails(result),
           ...(effectiveReplyTo ? { replyTo: effectiveReplyTo } : {}),
+          ...(request.expectsReply ? { awaitingReply: questions.get(result.id, getIntercomScopeId())?.state === "awaiting", asynchronous: true } : {}),
           ...(target.projectPane ? { openedProjectPane: true, paneId: target.projectPane.paneId, projectRoot: target.projectPane.projectRoot } : {}),
         },
       };
@@ -2036,6 +2060,20 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       timestamp: Date.now(),
     });
   }
+  function restoreReplyContexts(ctx: ExtensionContext): void {
+    replyTracker.reset();
+    for (const entry of ctx.sessionManager.getBranch?.() ?? []) {
+      const value = entry as any;
+      const details = value.message?.customType === "intercom_message" ? value.message.details : undefined;
+      if (details?.scope === getIntercomScopeId() && typeof details?.from?.id === "string" && typeof details?.message?.content?.text === "string") {
+        replyTracker.recordIncomingMessage(details.from, details.message, details.message.receiverReceivedAt ?? details.message.timestamp);
+      }
+      if (value.type === "custom" && value.data?.scope === getIntercomScopeId()) {
+        if (value.customType === "intercom_sent" && value.data.message?.replyTo) replyTracker.dismissPendingAsk(value.data.message.replyTo);
+        if (value.customType === "intercom_inbound_withdrawn") replyTracker.dismissPendingAsk(value.data.id);
+      }
+    }
+  }
   function startSessionRuntime(ctx: ExtensionContext): void {
     const previousClient = client;
     failPendingOutboxRequests(runtimeGeneration, "session_ended", "Session replaced");
@@ -2050,7 +2088,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     clearStartupConnectTimer();
     clearNamePollTimer();
     rejectReplyWaiter(new Error("Session replaced"));
-    replyTracker.reset();
+    restoreReplyContexts(ctx);
+    questions.restore(ctx.sessionManager.getBranch?.() ?? [], getIntercomScopeId());
     if (previousClient) {
       client = null;
       void previousClient.disconnect().catch(() => undefined);
@@ -2606,12 +2645,12 @@ Usage:
   intercom({ action: "list-cwd", cwd: "/path" })  → List sessions in a specific directory
   intercom({ action: "send", to: "name-or-id", message: "..." })  → Send message
   intercom({ action: "send", cwd: "/path", openProjectPaneIfMissing: true, message: "..." }) → Open a visible Herdr project pane when needed, then send
-  intercom({ action: "ask", to: "name-or-id", message: "..." })   → Ask and wait for reply
+  intercom({ action: "ask", to: "name-or-id", message: "..." })   → Ask asynchronously; return a receipt and track the expected answer
   intercom({ action: "handover", to: "name-or-id", message: "next task" }) → Summarize this session and hand it over; the receiver acts on it
   intercom({ action: "handover", cwd: "/path", openProjectPaneIfMissing: true }) → Hand over to the session in that project, opening a Herdr pane when needed
   intercom({ action: "cancel", messageId: "..." })                 → Request cancellation of a sent message
-  intercom({ action: "reply", message: "..." })                      → Reply to the active/single pending ask
-  intercom({ action: "pending" })                                      → List unresolved inbound asks
+  intercom({ action: "reply", message: "..." })                      → Reply to a send or ask; use the incoming exact replyTo hint
+  intercom({ action: "pending" })                                      → List questions needing your answer and questions you are awaiting
   intercom({ action: "status" })                  → Show connection status`,
     promptSnippet:
       "Use to coordinate with other local pi sessions: list peers, send updates, ask for help, or check intercom connectivity.",
@@ -2621,7 +2660,7 @@ Usage:
         description: "Action: 'list', 'list-cwd', 'send', 'ask', 'handover', 'reply', 'pending', 'status', or 'cancel'. 'handover' summarizes this session with the current model and sends it to the target, which acts on it; 'message' is the optional next task.",
       }),
       to: Type.Optional(Type.String({
-        description: "Target session: name, full session ID, or the short id shown in parentheses by 'list' (a leading ID prefix resolves; when no session has this exact name or ID, a leading name prefix shared by exactly one connected session also resolves, otherwise use the full name). For send/ask/handover with cwd, omit to target the sole live session in that cwd or the newly opened project-pane session. For 'reply', disambiguates the pending ask.",
+        description: "Target session: name, full session ID, or the short id shown in parentheses by 'list' (a leading ID prefix resolves; when no session has this exact name or ID, a leading name prefix shared by exactly one connected session also resolves, otherwise use the full name). For send/ask/handover with cwd, omit to target the sole live session in that cwd or the newly opened project-pane session. For 'reply', disambiguates the inbound message; use replyTo when several messages match.",
       })),
       message: Type.Optional(Type.String({
         description: "Message to send (for 'send', 'ask', or 'reply' action). For 'handover', the optional next task for the receiver.",
@@ -2765,17 +2804,19 @@ Usage:
             };
           }
           try {
+            const withdrawn = questions.withdraw(messageId, getIntercomScopeId());
+            if (withdrawn) pi.appendEntry("intercom_question_withdrawn", { id: messageId, scope: getIntercomScopeId() });
             const result = await connectedClient.cancelMessage(messageId);
             if (!result.delivered) {
               const errorText = result.reason ?? "Message may not exist or may belong to another sender.";
               return {
-                content: [{ type: "text", text: `Cancellation for ${messageId} was not delivered: ${errorText}` }],
-                details: { messageId, delivered: false, reason: result.reason },
+                content: [{ type: "text", text: `${withdrawn ? "Question withdrawn locally. " : ""}Cancellation for ${messageId} was not delivered: ${errorText}` }],
+                details: { messageId, delivered: false, reason: result.reason, withdrawn },
               };
             }
             return {
               content: [{ type: "text", text: `Cancellation requested for ${messageId}` }],
-              details: { messageId, delivered: true },
+              details: { messageId, delivered: true, withdrawn },
             };
           } catch (error) {
             return {
@@ -2824,108 +2865,12 @@ Usage:
 
         case "ask": {
           if ((!to && !cwd) || !message) {
-            return {
-              content: [{ type: "text", text: "Missing 'to' or 'cwd', or missing 'message' parameter" }],
-              details: { error: true },
-            };
+            return { content: [{ type: "text", text: "Missing 'to' or 'cwd', or missing 'message' parameter" }], details: { error: true } };
           }
-
-          if (replyWaiter) {
-            return {
-              content: [{ type: "text", text: "Already waiting for a reply" }],
-              details: { error: true },
-            };
-          }
-
-          if (_signal?.aborted) {
-            return {
-              content: [{ type: "text", text: "Cancelled" }],
-              details: { error: true },
-            };
-          }
-          let deliveryState = "created";
-          let questionId: string | null = null;
-
-          try {
-            if (openProjectPaneIfMissing && !cwd) {
-              return {
-                content: [{ type: "text", text: "openProjectPaneIfMissing requires a target cwd." }],
-                details: { error: true },
-              };
-            }
-            let target: DeliveryTarget;
-            if (cwd) {
-              target = await resolveCwdDeliveryTarget(connectedClient, { to, cwd, openProjectPaneIfMissing, focus, signal: _signal });
-            } else {
-              target = { id: (await resolveSessionTarget(connectedClient, to!)) ?? to!, label: to! };
-            }
-            const sendTo = target.id;
-            const targetDisplay = target.projectPane ? target.label : to ?? target.label;
-            if (_signal?.aborted) {
-              return {
-                content: [{ type: "text", text: "Cancelled" }],
-                details: { error: true },
-              };
-            }
-            if (sendTo === connectedClient.sessionId) {
-              return {
-                content: [{ type: "text", text: "Cannot message the current session" }],
-                details: { error: true },
-              };
-            }
-            if (replyWaiter) {
-              return {
-                content: [{ type: "text", text: "Already waiting for a reply" }],
-                details: { error: true },
-              };
-            }
-            const sent = await askWithNamePrefixFallback(connectedClient, { rawTo: cwd ? "" : to!, firstTarget: sendTo, display: targetDisplay }, { text: message, attachments, replyTo, supersedes, retryOf }, {
-              signal: _signal,
-              onAttempt: (askId) => { questionId = askId; },
-              deliveryState: () => latestDeliveryState(questionId, deliveryState),
-            });
-            const { result: sendResult, display: askTarget, resolution } = sent;
-
-            deliveryState = sendResult.delivery;
-            if (!sendResult.delivered) {
-              const errorText = sent.noMatchText
-                ? `${sent.noMatchText} ${BLOCKING_ASK_GUIDANCE}`
-                : sendResult.code === "E_TARGET_DISCONNECTED"
-                  ? `Session "${askTarget}" is not currently connected. ${BLOCKING_ASK_GUIDANCE}`
-                  : `${undeliveredText(askTarget, sendResult)}${resolution}`;
-              return {
-                content: [{ type: "text", text: errorText }],
-                details: { error: true, ...deliveryDetails(sendResult) },
-              };
-            }
-            pi.appendEntry("intercom_sent", {
-              to: askTarget,
-              message: { text: message, attachments, replyTo, supersedes, retryOf },
-              messageId: sendResult.id,
-              timestamp: Date.now(),
-            });
-            const replyMessage = await sent.reply;
-            const replyText = replyMessage.content.text;
-            const replyAttachments = replyMessage.content.attachments?.length
-              ? formatAttachments(replyMessage.content.attachments)
-              : "";
-            pi.appendEntry("intercom_received", {
-              from: askTarget,
-              message: { text: replyText, attachments: replyMessage.content.attachments },
-              messageId: replyMessage.id,
-              timestamp: replyMessage.timestamp,
-            });
-            return {
-              content: [{ type: "text", text: `**Reply from ${askTarget}${resolution}:**\n${replyText}${replyAttachments}` }],
-              details: target.projectPane ? { openedProjectPane: true, paneId: target.projectPane.paneId, projectRoot: target.projectPane.projectRoot } : {},
-            };
-          } catch (error) {
-            rejectReplyWaiter(toError(error));
-            return {
-              content: [{ type: "text", text: `Failed: ${getErrorMessage(error)}` }],
-              details: { error: true, ...(questionId ? { messageId: questionId, deliveryState: latestDeliveryState(questionId, deliveryState) } : {}) },
-            };
-          }
+          return deliverMessage(connectedClient, ctx, _signal, {
+            to, cwd, openProjectPaneIfMissing, focus, message, attachments, replyTo, supersedes, retryOf,
+            expectsReply: true,
+          });
         }
 
         case "reply": {
@@ -2962,6 +2907,7 @@ Usage:
             pi.appendEntry("intercom_sent", {
               to: target.from.name || target.from.id,
               message: { text: message, attachments, replyTo: target.message.id },
+              scope: getIntercomScopeId(),
               messageId: result.id,
               timestamp: Date.now(),
             });
@@ -2978,24 +2924,18 @@ Usage:
         }
 
         case "pending": {
-          const pendingAsks = replyTracker.listPending();
-          if (pendingAsks.length === 0) {
-            return {
-              content: [{ type: "text", text: "No unresolved inbound asks." }],
-              details: {},
-            };
-          }
-
-          const now = Date.now();
-          const lines = pendingAsks.map(({ from, message, receivedAt }) => {
-            const preview = message.content.text.replace(/\s+/g, " ").slice(0, 80);
-            const elapsedSeconds = Math.max(0, Math.floor((now - receivedAt) / 1000));
-            return `- ${from.name || from.id} · ${message.id} · ${elapsedSeconds}s ago · ${preview}`;
-          });
-          return {
-            content: [{ type: "text", text: `**Pending asks:**\n${lines.join("\n")}` }],
-            details: {},
-          };
+          const inbound = replyTracker.listPending();
+          const outbound = questions.list(getIntercomScopeId());
+          const preview = (text: string) => text.replace(/\s+/g, " ").slice(0, 100);
+          const lines = [
+            "**Questions needing your answer:**",
+            ...inbound.map(q => `- ${q.from.name || q.from.id} · ${q.message.id} · ${Date.now() - q.receivedAt > getAskTimeoutMs() ? "stale · " : ""}${preview(q.message.content.text)}`),
+            ...(inbound.length ? [] : ["No unresolved inbound asks."]),
+            "**Questions you are awaiting:**",
+            ...outbound.map(q => `- ${q.to} · ${q.id} · ${q.stale ? "stale (no automatic retry)" : q.delivery === "confirmed" ? "awaiting answer" : "delivery unconfirmed"} · ${preview(q.text)}`),
+            ...(outbound.length ? [] : ["None."]),
+          ];
+          return { content: [{ type: "text", text: lines.join("\n") }], details: { inbound: inbound.length, outbound: outbound.length } };
         }
 
         case "status": {
@@ -3180,6 +3120,8 @@ Usage:
     }
 
     setIntercomScopeId(nextPool);
+    restoreReplyContexts(liveContext);
+    questions.restore(liveContext.sessionManager.getBranch?.() ?? [], nextPool);
     const previousClient = client;
     client = null;
     clearReconnectTimer();
@@ -3398,6 +3340,25 @@ Usage:
       notifyIfLive(ctx, result.queued ? queuedText(targetLabel) : `Message sent to ${targetLabel}`, "info", overlayGeneration);
     }
   }
+
+  pi.registerCommand("intercom-threads", {
+    description: "Read-only conversation threads in this Intercom pool (no model calls)",
+    handler: async (_args, ctx) => {
+      if (!ctx.hasUI) return;
+      await ctx.ui.custom<void>((tui, theme, _keys, done) => {
+        const panel = new ThreadsOverlay(theme, conversationReader(getIntercomScopeId), () => tui.terminal.rows, () => done());
+        const timer = setInterval(() => tui.requestRender(), 500);
+        timer.unref();
+        return {
+          invalidate: () => panel.invalidate(),
+          render: (width: number) => panel.render(width),
+          handleInput: (data: string) => { panel.handleInput(data); tui.requestRender(); },
+          handleMouse: (event: Parameters<ThreadsOverlay["handleMouse"]>[0]) => panel.handleMouse(event),
+          dispose: () => clearInterval(timer),
+        };
+      }, { overlay: true, overlayOptions: { width: "90%", maxHeight: "80%", anchor: "center" } });
+    },
+  });
 
   pi.registerCommand("intercom", {
     description: "Open session intercom overlay",
