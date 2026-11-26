@@ -10,10 +10,9 @@ export class InlineMessageComponent implements Component {
   private theme: Theme;
   private replyCommand?: string;
   private bodyText?: string;
-  // Caches assume message/bodyText never mutate after construction; theme
-  // styling stays outside the caches so live theme changes apply per render.
   private collapsedPreview?: string;
   private wrappedBody?: { width: number; lines: string[] };
+  private rendered?: { width: number; collapsed: boolean; lines: string[] };
 
   constructor(
     from: SessionInfo,
@@ -31,7 +30,9 @@ export class InlineMessageComponent implements Component {
     this.bodyText = bodyText;
   }
 
-  invalidate(): void {}
+  invalidate(): void {
+    this.rendered = undefined;
+  }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (event.type !== "click" || event.button !== "left"
@@ -44,8 +45,14 @@ export class InlineMessageComponent implements Component {
 
   render(width: number): string[] {
     const collapsed = !this.expansionState.expanded;
-    const lines: string[] = [];
-    const borderChar = "─";
+    const cached = this.rendered;
+    if (cached && cached.width === width && cached.collapsed === collapsed) return cached.lines;
+    const lines = this.renderLines(width, collapsed);
+    this.rendered = { width, collapsed, lines };
+    return lines;
+  }
+
+  private renderLines(width: number, collapsed: boolean): string[] {
     const remoteSender = this.message.crossMachine && relaySenderName(this.message.crossMachine.origin);
     const senderName = remoteSender
       ? `${remoteSender} · unverified cross-machine`
@@ -53,6 +60,8 @@ export class InlineMessageComponent implements Component {
     const replyLabel = remoteSender
       ? `To send a new message to ${remoteSender}:`
       : "To reply:";
+    const lines: string[] = [];
+    const borderChar = "─";
     if (width < 3) {
       return [truncateToWidth(`From ${senderName}`, width)];
     }
@@ -85,6 +94,7 @@ export class InlineMessageComponent implements Component {
       }
       if (this.message.provenance?.type === "extension_outbox") meta.push(`Via ${this.message.provenance.extensionName}`);
       if (this.message.replyTo && !this.message.expectsReply) meta.push(`Reply to ${this.message.replyTo.slice(0, 8)}`);
+      if (this.message.lateReplyTo) meta.push(`Late reply to ${this.message.lateReplyTo.slice(0, 8)}`);
       meta.push("Ctrl+O to expand · Click message (fullscreen)");
 
       lines.push(frameLine(this.theme.fg("dim", ` ${meta.join(" · ")}`)));
@@ -120,6 +130,11 @@ export class InlineMessageComponent implements Component {
     if (this.message.replyTo && !this.message.expectsReply) {
       lines.push(frameLine(""));
       lines.push(frameLine(this.theme.fg("dim", ` Reply to ${this.message.replyTo.slice(0, 8)}`)));
+    }
+
+    if (this.message.lateReplyTo) {
+      lines.push(frameLine(""));
+      lines.push(frameLine(this.theme.fg("dim", ` Late reply to ${this.message.lateReplyTo.slice(0, 8)}`)));
     }
 
     if (this.message.provenance?.type === "extension_outbox") {

@@ -88,6 +88,10 @@ function isAttachment(value: unknown): value is Attachment {
     return false;
   }
 
+  if (value.sha256 !== undefined && typeof value.sha256 !== "string") {
+    return false;
+  }
+
   return value.language === undefined || typeof value.language === "string";
 }
 
@@ -141,7 +145,15 @@ export function isMessage(value: unknown): value is Message {
     return false;
   }
 
+  if (value.lateReplyTo !== undefined && typeof value.lateReplyTo !== "string") {
+    return false;
+  }
+
   if (value.expectsReply !== undefined && typeof value.expectsReply !== "boolean") {
+    return false;
+  }
+
+  if (value.noWake !== undefined && typeof value.noWake !== "boolean") {
     return false;
   }
 
@@ -168,6 +180,7 @@ export function messageDeliveryFingerprint(message: Message, targetId: string): 
     attachments: message.content.attachments,
     replyTo: message.replyTo,
     expectsReply: message.expectsReply,
+    noWake: message.noWake,
     supersedes: message.supersedes,
     retryOf: message.retryOf,
     provenance: message.provenance,
@@ -223,6 +236,9 @@ export function isSessionInfo(value: unknown): value is SessionInfo {
   if (value.herdrPaneId !== undefined && typeof value.herdrPaneId !== "string") {
     return false;
   }
+  if (value.herdrTerminalId !== undefined && typeof value.herdrTerminalId !== "string") {
+    return false;
+  }
   if (value.herdrLocation !== undefined && !isHerdrLocation(value.herdrLocation)) {
     return false;
   }
@@ -262,6 +278,9 @@ export function isSessionRegistration(value: unknown): value is SessionRegistrat
     return false;
   }
   if (value.herdrPaneId !== undefined && typeof value.herdrPaneId !== "string") {
+    return false;
+  }
+  if (value.herdrTerminalId !== undefined && typeof value.herdrTerminalId !== "string") {
     return false;
   }
   if (value.herdrSessionPath !== undefined && typeof value.herdrSessionPath !== "string") {

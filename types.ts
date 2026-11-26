@@ -10,6 +10,8 @@ export interface DeliveryDetails {
   code?: string;
   retryable: boolean;
   outcomeKnown: boolean;
+  /** Set when the broker delivered a reply to an ask that was no longer open as a plain message. */
+  demoted?: "late_reply";
 }
 
 export type HerdrLocation =
@@ -61,6 +63,8 @@ export interface SessionInfo {
   tmuxPane?: string;
   /** Launch-time Herdr pane alias. It may differ from the current pane id after a move. */
   herdrPaneId?: string;
+  /** herdr-core terminal address (HC_TERMINAL_ID) of a session hosted by the Herdr app. */
+  herdrTerminalId?: string;
   /** Present on list responses. `current` is freshly resolved for that request;
    *  other states explicitly distinguish non-Herdr sessions from failures. */
   herdrLocation?: HerdrLocation;
@@ -92,7 +96,11 @@ export interface Message {
   supersedes?: string;
   retryOf?: string;
   replyTo?: string;
+  /** Broker-set only: the ask this message answered after the ask was no longer open. Display-only. */
+  lateReplyTo?: string;
   expectsReply?: boolean;
+  /** Sender asked that this message not start a turn in an idle receiver. */
+  noWake?: boolean;
   provenance?: MessageProvenance;
   crossMachine?: CrossMachineProvenance;
   content: {
@@ -113,6 +121,7 @@ export interface Attachment {
   name: string;
   content: string;
   language?: string;
+  sha256?: string;
 }
 
 export type MessageReceiptStatus = "receiver_received" | "queued" | "injected" | "acknowledged" | "expired" | "cancelled" | "superseded" | "cancellation_requested";
